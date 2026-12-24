@@ -12,6 +12,7 @@ use std::fmt;
 use std::io::IoSlice;
 use std::os::fd::BorrowedFd;
 use std::sync::Arc;
+use std::sync::mpsc;
 use std::time::Duration;
 #[cfg(target_os = "macos")]
 use std::time::SystemTime;
@@ -60,10 +61,21 @@ pub trait CustomReplySender: Send + Sync + 'static {
 /// A session over `/dev/fuse` builds these itself; use [`ReplySender::custom`] to
 /// reply over a transport of your own.
 #[derive(Debug, Clone)]
-pub struct ReplySender(ReplySenderKind);
+pub struct ReplySender(ReplySenderKind, pub(crate) Option<Arc<ReplyContext>>);
+
+#[derive(Debug)]
+pub(crate) struct ReplyContext {
+    pub(crate) session: Arc<dyn crate::SessionMapping>,
+    pub(crate) node: INodeNo,
+    pub(crate) name: Option<std::ffi::OsString>,
+    pub(crate) request: crate::Request,
+    pub(crate) flags: crate::OpenFlags,
+    pub(crate) directory: bool,
+}
 
 #[derive(Clone)]
 enum ReplySenderKind {
+    Capture(mpsc::Sender<Result<u64, Errno>>),
     Channel(ChannelSender),
     Custom(Arc<dyn CustomReplySender>),
     #[cfg(test)]
@@ -75,6 +87,7 @@ enum ReplySenderKind {
 impl fmt::Debug for ReplySenderKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            ReplySenderKind::Capture(_) => f.write_str("Capture"),
             ReplySenderKind::Channel(sender) => f.debug_tuple("Channel").field(sender).finish(),
             ReplySenderKind::Custom(_) => f.debug_tuple("Custom").finish(),
             #[cfg(test)]
@@ -88,26 +101,27 @@ impl fmt::Debug for ReplySenderKind {
 impl ReplySender {
     /// Reply over a caller-supplied transport.
     pub fn custom(sender: Arc<dyn CustomReplySender>) -> Self {
-        Self(ReplySenderKind::Custom(sender))
+        Self(ReplySenderKind::Custom(sender), None)
     }
 
     pub(crate) fn channel(sender: ChannelSender) -> Self {
-        Self(ReplySenderKind::Channel(sender))
+        Self(ReplySenderKind::Channel(sender), None)
     }
 
     #[cfg(test)]
     pub(crate) fn assert(sender: AssertSender) -> Self {
-        Self(ReplySenderKind::Assert(sender))
+        Self(ReplySenderKind::Assert(sender), None)
     }
 
     #[cfg(test)]
     pub(crate) fn sync(sender: std::sync::mpsc::SyncSender<()>) -> Self {
-        Self(ReplySenderKind::Sync(sender))
+        Self(ReplySenderKind::Sync(sender), None)
     }
 
     /// Send data.
     pub(crate) fn send(&self, data: &[IoSlice<'_>]) -> std::io::Result<()> {
         match &self.0 {
+            ReplySenderKind::Capture(_) => unreachable!(),
             ReplySenderKind::Channel(sender) => sender.send(data),
             ReplySenderKind::Custom(sender) => sender.send(data),
             #[cfg(test)]
@@ -123,6 +137,7 @@ impl ReplySender {
     /// Open a backing file
     pub(crate) fn open_backing(&self, fd: BorrowedFd<'_>) -> std::io::Result<BackingId> {
         match &self.0 {
+            ReplySenderKind::Capture(_) => Err(std::io::Error::from_raw_os_error(libc::ENOSYS)),
             ReplySenderKind::Channel(sender) => sender.open_backing(fd),
             ReplySenderKind::Custom(sender) => sender.open_backing(fd),
             #[cfg(test)]
@@ -135,6 +150,7 @@ impl ReplySender {
     /// Wraps a raw backing file ID
     pub(crate) unsafe fn wrap_backing(&self, id: u32) -> BackingId {
         match &self.0 {
+            ReplySenderKind::Capture(_) => unreachable!(),
             ReplySenderKind::Channel(sender) => unsafe { sender.wrap_backing(id) },
             // Only reachable by way of `open_backing`, which custom transports
             // reject unless they have opted into passthrough.
@@ -199,9 +215,32 @@ impl Reply for ReplyRaw {
 }
 
 impl ReplyRaw {
+    fn context(&self) -> Option<&ReplyContext> {
+        self.sender.as_ref()?.1.as_deref()
+    }
+
+    fn client_inode(&self, node: INodeNo) -> INodeNo {
+        self.context()
+            .map_or(node, |ctx| ctx.session.client_inode(node))
+    }
+
+    fn capture(&mut self, result: Result<u64, Errno>) -> bool {
+        if let Some(ReplySender(ReplySenderKind::Capture(tx), _)) = &self.sender {
+            let _ = tx.send(result);
+            self.sender = None;
+            return true;
+        }
+        false
+    }
+
     /// Reply to a request with the given error code and data. Must be called
     /// only once (the `ok` and `error` methods ensure this by consuming `self`)
     pub(crate) fn send_ll_mut(&mut self, response: &impl Response) {
+        if let Some(error) = response.errno() {
+            if self.capture(Err(error)) {
+                return;
+            }
+        }
         assert!(self.sender.is_some());
         let sender = self.sender.take().unwrap();
         let res = response.with_iovec(self.unique, |iov| sender.send(iov));
@@ -311,6 +350,15 @@ impl Reply for ReplyEntry {
 }
 
 impl ReplyEntry {
+    /// Capture the returned node ID or errno for a direct filesystem call.
+    pub fn capture(unique: ll::RequestId) -> (Self, mpsc::Receiver<Result<u64, Errno>>) {
+        let (tx, rx) = mpsc::channel();
+        (
+            Self::new(unique, ReplySender(ReplySenderKind::Capture(tx), None)),
+            rx,
+        )
+    }
+
     /// Reply to a request with the given entry
     pub fn entry(self, ttl: &Duration, attr: &FileAttr, generation: Generation) {
         self.entry_with_nodeid(attr.ino, ttl, ttl, attr, generation);
@@ -341,13 +389,21 @@ impl ReplyEntry {
     /// entry's nodeid. The kernel addresses later requests for the entry by
     /// `nodeid` and reports `attr.ino` as its `st_ino`.
     pub fn entry_with_nodeid(
-        self,
+        mut self,
         nodeid: INodeNo,
         attr_ttl: &Duration,
         entry_ttl: &Duration,
         attr: &FileAttr,
         generation: Generation,
     ) {
+        if self.reply.capture(Ok(nodeid.0)) {
+            return;
+        }
+        let nodeid = self.reply.client_inode(nodeid);
+        if let Some(ctx) = self.reply.context() {
+            ctx.session
+                .entry(ctx.node, ctx.name.as_deref().unwrap(), nodeid);
+        }
         self.reply.send_ll(&ll::ResponseStruct::new_entry(
             nodeid,
             generation,
@@ -450,14 +506,34 @@ impl Reply for ReplyOpen {
 }
 
 impl ReplyOpen {
+    /// Capture the returned file handle or errno for a direct filesystem call.
+    pub fn capture(unique: ll::RequestId) -> (Self, mpsc::Receiver<Result<u64, Errno>>) {
+        let (tx, rx) = mpsc::channel();
+        (
+            Self::new(unique, ReplySender(ReplySenderKind::Capture(tx), None)),
+            rx,
+        )
+    }
+
     /// Reply to a request with the given open result
     /// # Panics
     /// When attempting to use kernel passthrough.
     /// Use [`opened_passthrough()`](Self::opened_passthrough) instead.
     pub fn opened(self, fh: ll::FileHandle, flags: FopenFlags) {
         assert!(!flags.contains(FopenFlags::FOPEN_PASSTHROUGH));
+        self.send_open(fh, flags, 0);
+    }
+
+    fn send_open(mut self, fh: ll::FileHandle, flags: FopenFlags, backing_id: u32) {
+        if self.reply.capture(Ok(fh.0)) {
+            return;
+        }
+        let fh = self.reply.context().map_or(fh, |ctx| {
+            ctx.session
+                .opened(&ctx.request, ctx.node, ctx.flags, ctx.directory, fh)
+        });
         self.reply
-            .send_ll(&ll::ResponseStruct::new_open(fh, flags, 0));
+            .send_ll(&ll::ResponseStruct::new_open(fh, flags, backing_id));
     }
 
     /// Registers a fd for passthrough, returning a `BackingId`.  Once you have the backing ID,
@@ -493,11 +569,7 @@ impl ReplyOpen {
     pub fn opened_passthrough(self, fh: ll::FileHandle, flags: FopenFlags, backing_id: &BackingId) {
         // TODO: assert passthrough capability is enabled.
         let flags = flags | FopenFlags::FOPEN_PASSTHROUGH;
-        self.reply.send_ll(&ll::ResponseStruct::new_open(
-            fh,
-            flags,
-            backing_id.backing_id,
-        ));
+        self.send_open(fh, flags, backing_id.backing_id);
     }
 
     /// Reply to a request with the given error code
@@ -642,6 +714,13 @@ impl ReplyCreate {
         flags: FopenFlags,
         backing_id: u32,
     ) {
+        let nodeid = self.reply.client_inode(nodeid);
+        let fh = self.reply.context().map_or(fh, |ctx| {
+            ctx.session
+                .entry(ctx.node, ctx.name.as_deref().unwrap(), nodeid);
+            ctx.session
+                .opened(&ctx.request, nodeid, ctx.flags, false, fh)
+        });
         self.reply.send_ll(&ll::ResponseStruct::new_create(
             nodeid,
             ttl,
@@ -935,7 +1014,8 @@ impl ReplyDirectoryPlus {
         generation: Generation,
     ) -> bool {
         let name = name.as_ref();
-        self.buf.push(&DirEntryPlus::new(
+        let ino = self.reply.client_inode(ino);
+        let full = self.buf.push(&DirEntryPlus::new(
             ino,
             generation,
             DirEntOffset(offset),
@@ -943,7 +1023,13 @@ impl ReplyDirectoryPlus {
             *ttl,
             ll::reply::Attr::with_mapping(attr, self.mapping),
             *ttl,
-        ))
+        ));
+        if !full {
+            if let Some(ctx) = self.reply.context() {
+                ctx.session.entry(ctx.node, name, ino);
+            }
+        }
+        full
     }
 
     /// Reply to a request with the filled directory buffer

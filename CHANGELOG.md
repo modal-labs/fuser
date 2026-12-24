@@ -1,6 +1,7 @@
 # FUSE for Rust - Changelog
 
 ## Unreleased
+* Add optional session ID mapping and typed lookup and open replies for custom transports.
 * Reject malformed FUSE requests without panicking.
 * Add `ReplyEntry::entry_with_nodeid()`, `ReplyCreate::created_with_nodeid()` and
   `ReplyCreate::created_passthrough_with_nodeid()` to reply with a nodeid other than `attr.ino`

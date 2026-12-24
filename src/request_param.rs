@@ -9,6 +9,20 @@ pub struct Request {
 }
 
 impl Request {
+    /// Construct a request for direct filesystem calls with filesystem-side credentials.
+    pub fn new(unique: ll::RequestId, uid: u32, gid: u32, pid: u32) -> Self {
+        use zerocopy::FromZeros;
+        Self {
+            header: fuse_in_header {
+                unique: unique.0,
+                uid,
+                gid,
+                pid,
+                ..fuse_in_header::new_zeroed()
+            },
+        }
+    }
+
     pub(crate) fn from_header(header: &fuse_in_header, mapping: FilesystemMapping) -> Self {
         Self {
             header: fuse_in_header {

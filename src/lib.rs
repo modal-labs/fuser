@@ -78,6 +78,7 @@ pub use crate::reply::ReplyStatfs;
 pub use crate::reply::ReplyWrite;
 pub use crate::reply::ReplyXattr;
 pub use crate::request::RequestWithSender;
+pub use crate::request::SessionMapping;
 pub use crate::request_param::Request;
 pub use crate::session::BackgroundSession;
 pub use crate::session::DispatchContext;
