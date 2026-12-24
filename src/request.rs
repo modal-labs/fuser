@@ -6,13 +6,18 @@
 //! TODO: This module is meant to go away soon in favor of `ll::Request`.
 
 use std::convert::TryFrom;
+use std::ffi::OsStr;
 use std::path::Path;
+use std::sync::Arc;
 
 use log::debug;
 use log::error;
 
+use crate::FileHandle;
 use crate::Filesystem;
 use crate::FilesystemMapping;
+use crate::INodeNo;
+use crate::OpenFlags;
 use crate::PollNotifier;
 use crate::RenameFlags;
 use crate::Request;
@@ -24,6 +29,7 @@ use crate::ll::ResponseErrno;
 use crate::ll::fuse_abi::fuse_opcode;
 use crate::ll::request::RequestError;
 use crate::reply::Reply;
+use crate::reply::ReplyContext;
 use crate::reply::ReplyDirectory;
 use crate::reply::ReplyDirectoryPlus;
 use crate::reply::ReplyEmpty;
@@ -31,6 +37,30 @@ use crate::reply::ReplyRaw;
 use crate::reply::ReplySender;
 use crate::session::DispatchContext;
 use crate::session::SessionACL;
+
+/// Optional session translation for custom transports. IDs passed to these
+/// methods are client IDs unless otherwise noted.
+pub trait SessionMapping: std::fmt::Debug + Send + Sync + 'static {
+    /// Resolve a client inode for dispatch.
+    fn inode(&self, ino: INodeNo) -> INodeNo;
+    /// Translate a filesystem node ID for entry replies. This leaves st_ino alone.
+    fn client_inode(&self, local: INodeNo) -> INodeNo;
+    /// Resolve a client handle, retiring it on release.
+    fn handle(&self, ino: INodeNo, fh: FileHandle, release: bool) -> Result<FileHandle, Errno>;
+    /// Drop client lookup references.
+    fn forget(&self, ino: INodeNo, count: u64);
+    /// Record a lookup, creation, or directory-plus entry.
+    fn entry(&self, parent: INodeNo, name: &OsStr, node: INodeNo);
+    /// Map the filesystem handle for a successful open or create reply.
+    fn opened(
+        &self,
+        req: &Request,
+        ino: INodeNo,
+        flags: OpenFlags,
+        directory: bool,
+        fh: FileHandle,
+    ) -> FileHandle;
+}
 
 /// A parsed FUSE request paired with the transport its reply goes back on.
 ///
@@ -43,6 +73,7 @@ pub struct RequestWithSender<'a> {
     /// Parsed request
     pub(crate) request: ll::AnyRequest<'a>,
     mapping: FilesystemMapping,
+    session: Option<Arc<dyn SessionMapping>>,
 }
 
 impl<'a> RequestWithSender<'a> {
@@ -62,6 +93,7 @@ impl<'a> RequestWithSender<'a> {
             sender,
             request,
             mapping: FilesystemMapping::default(),
+            session: None,
         })
     }
 
@@ -72,6 +104,40 @@ impl<'a> RequestWithSender<'a> {
     pub fn with_mapping(mut self, mapping: FilesystemMapping) -> Self {
         self.mapping = mapping;
         self
+    }
+
+    /// Translate session identifiers and observe successful replies.
+    pub fn with_session(mut self, session: Arc<dyn SessionMapping>) -> Self {
+        self.session = Some(session);
+        self
+    }
+
+    fn tracked_sender(
+        &self,
+        name: Option<&OsStr>,
+        flags: OpenFlags,
+        directory: bool,
+    ) -> ReplySender {
+        let mut sender = self.sender.clone();
+        if let Some(session) = &self.session {
+            sender.1 = Some(Arc::new(ReplyContext {
+                session: session.clone(),
+                node: self.request.nodeid(),
+                name: name.map(OsStr::to_owned),
+                request: Request::from_header(self.request.header(), self.mapping),
+                flags,
+                directory,
+            }));
+        }
+        sender
+    }
+
+    fn tracked<T: Reply>(&self, name: Option<&OsStr>, flags: OpenFlags, directory: bool) -> T {
+        T::new(
+            self.request.unique(),
+            self.tracked_sender(name, flags, directory),
+        )
+        .with_mapping(self.mapping)
     }
 
     /// Whether this request ends the FUSE session.
@@ -148,6 +214,16 @@ impl<'a> RequestWithSender<'a> {
         let filesystem = se.filesystem;
         let request = Request::from_header(self.request.header(), self.mapping);
 
+        let client = self.request.nodeid();
+        let inode = |ino| self.session.as_ref().map_or(ino, |s| s.inode(ino));
+        let node = inode(client);
+        let release = matches!(op, ll::Operation::Release(_) | ll::Operation::ReleaseDir(_));
+        let resolve = |ino, fh| {
+            self.session
+                .as_ref()
+                .map_or(Ok(fh), |s| s.handle(ino, fh, release))
+        };
+        let handle = |fh| resolve(client, fh);
         match op {
             // Filesystem initialization - should not happen after handshake completed
             ll::Operation::Init(_) => {
@@ -167,26 +243,29 @@ impl<'a> RequestWithSender<'a> {
             ll::Operation::Lookup(x) => {
                 filesystem.lookup(
                     &request,
-                    self.request.nodeid(),
+                    node,
                     x.name().as_ref(),
-                    self.reply(),
+                    self.tracked(Some(x.name().as_ref()), OpenFlags(0), false),
                 );
             }
             ll::Operation::Forget(x) => {
-                filesystem.forget(&request, self.request.nodeid(), x.nlookup()); // no reply
+                if let Some(session) = &self.session {
+                    session.forget(client, x.nlookup());
+                }
+                filesystem.forget(&request, node, x.nlookup()); // no reply
             }
             ll::Operation::GetAttr(_attr) => {
                 filesystem.getattr(
                     &request,
-                    self.request.nodeid(),
-                    _attr.file_handle(),
+                    node,
+                    _attr.file_handle().map(handle).transpose()?,
                     self.reply(),
                 );
             }
             ll::Operation::SetAttr(x) => {
                 filesystem.setattr(
                     &request,
-                    self.request.nodeid(),
+                    node,
                     x.mode(),
                     x.uid().map(|id| self.mapping.uid.to_filesystem(id)),
                     x.gid().map(|id| self.mapping.gid.to_filesystem(id)),
@@ -194,7 +273,7 @@ impl<'a> RequestWithSender<'a> {
                     x.atime(),
                     x.mtime(),
                     x.ctime(),
-                    x.file_handle(),
+                    x.file_handle().map(handle).transpose()?,
                     x.crtime(),
                     x.chgtime(),
                     x.bkuptime(),
@@ -203,60 +282,50 @@ impl<'a> RequestWithSender<'a> {
                 );
             }
             ll::Operation::ReadLink(_) => {
-                filesystem.readlink(&request, self.request.nodeid(), self.reply());
+                filesystem.readlink(&request, node, self.reply());
             }
             ll::Operation::MkNod(x) => {
                 filesystem.mknod(
                     &request,
-                    self.request.nodeid(),
+                    node,
                     x.name().as_ref(),
                     x.mode(),
                     x.umask(),
                     x.rdev(),
-                    self.reply(),
+                    self.tracked(Some(x.name().as_ref()), OpenFlags(0), false),
                 );
             }
             ll::Operation::MkDir(x) => {
                 filesystem.mkdir(
                     &request,
-                    self.request.nodeid(),
+                    node,
                     x.name().as_ref(),
                     x.mode(),
                     x.umask(),
-                    self.reply(),
+                    self.tracked(Some(x.name().as_ref()), OpenFlags(0), false),
                 );
             }
             ll::Operation::Unlink(x) => {
-                filesystem.unlink(
-                    &request,
-                    self.request.nodeid(),
-                    x.name().as_ref(),
-                    self.reply(),
-                );
+                filesystem.unlink(&request, node, x.name().as_ref(), self.reply());
             }
             ll::Operation::RmDir(x) => {
-                filesystem.rmdir(
-                    &request,
-                    self.request.nodeid(),
-                    x.name().as_ref(),
-                    self.reply(),
-                );
+                filesystem.rmdir(&request, node, x.name().as_ref(), self.reply());
             }
             ll::Operation::SymLink(x) => {
                 filesystem.symlink(
                     &request,
-                    self.request.nodeid(),
+                    node,
                     x.link_name().as_ref(),
                     Path::new(x.target()),
-                    self.reply(),
+                    self.tracked(Some(x.link_name().as_ref()), OpenFlags(0), false),
                 );
             }
             ll::Operation::Rename(x) => {
                 filesystem.rename(
                     &request,
-                    self.request.nodeid(),
+                    node,
                     x.src().name.as_ref(),
-                    x.dest().dir,
+                    inode(x.dest().dir),
                     x.dest().name.as_ref(),
                     RenameFlags::empty(),
                     self.reply(),
@@ -265,20 +334,25 @@ impl<'a> RequestWithSender<'a> {
             ll::Operation::Link(x) => {
                 filesystem.link(
                     &request,
-                    x.inode_no(),
-                    self.request.nodeid(),
+                    inode(x.inode_no()),
+                    node,
                     x.dest().name.as_ref(),
-                    self.reply(),
+                    self.tracked(Some(x.dest().name.as_ref()), OpenFlags(0), false),
                 );
             }
             ll::Operation::Open(x) => {
-                filesystem.open(&request, self.request.nodeid(), x.flags(), self.reply());
+                filesystem.open(
+                    &request,
+                    node,
+                    x.flags(),
+                    self.tracked(None, x.flags(), false),
+                );
             }
             ll::Operation::Read(x) => {
                 filesystem.read(
                     &request,
-                    self.request.nodeid(),
-                    x.file_handle(),
+                    node,
+                    handle(x.file_handle())?,
                     x.offset()?,
                     x.size(),
                     x.flags(),
@@ -289,8 +363,8 @@ impl<'a> RequestWithSender<'a> {
             ll::Operation::Write(x) => {
                 filesystem.write(
                     &request,
-                    self.request.nodeid(),
-                    x.file_handle(),
+                    node,
+                    handle(x.file_handle())?,
                     x.offset()?,
                     x.data(),
                     x.write_flags(),
@@ -302,8 +376,8 @@ impl<'a> RequestWithSender<'a> {
             ll::Operation::Flush(x) => {
                 filesystem.flush(
                     &request,
-                    self.request.nodeid(),
-                    x.file_handle(),
+                    node,
+                    handle(x.file_handle())?,
                     x.lock_owner(),
                     self.reply(),
                 );
@@ -311,8 +385,8 @@ impl<'a> RequestWithSender<'a> {
             ll::Operation::Release(x) => {
                 filesystem.release(
                     &request,
-                    self.request.nodeid(),
-                    x.file_handle(),
+                    node,
+                    handle(x.file_handle())?,
                     x.flags(),
                     x.lock_owner(),
                     x.flush(),
@@ -322,20 +396,25 @@ impl<'a> RequestWithSender<'a> {
             ll::Operation::FSync(x) => {
                 filesystem.fsync(
                     &request,
-                    self.request.nodeid(),
-                    x.file_handle(),
+                    node,
+                    handle(x.file_handle())?,
                     x.fdatasync(),
                     self.reply(),
                 );
             }
             ll::Operation::OpenDir(x) => {
-                filesystem.opendir(&request, self.request.nodeid(), x.flags(), self.reply());
+                filesystem.opendir(
+                    &request,
+                    node,
+                    x.flags(),
+                    self.tracked(None, x.flags(), true),
+                );
             }
             ll::Operation::ReadDir(x) => {
                 filesystem.readdir(
                     &request,
-                    self.request.nodeid(),
-                    x.file_handle(),
+                    node,
+                    handle(x.file_handle())?,
                     x.offset(),
                     ReplyDirectory::new(
                         self.request.unique(),
@@ -347,8 +426,8 @@ impl<'a> RequestWithSender<'a> {
             ll::Operation::ReleaseDir(x) => {
                 filesystem.releasedir(
                     &request,
-                    self.request.nodeid(),
-                    x.file_handle(),
+                    node,
+                    handle(x.file_handle())?,
                     x.flags(),
                     self.reply(),
                 );
@@ -356,22 +435,22 @@ impl<'a> RequestWithSender<'a> {
             ll::Operation::FSyncDir(x) => {
                 filesystem.fsyncdir(
                     &request,
-                    self.request.nodeid(),
-                    x.file_handle(),
+                    node,
+                    handle(x.file_handle())?,
                     x.fdatasync(),
                     self.reply(),
                 );
             }
             ll::Operation::StatFs(_) => {
-                filesystem.statfs(&request, self.request.nodeid(), self.reply());
+                filesystem.statfs(&request, node, self.reply());
             }
             ll::Operation::SyncFs(_) => {
-                filesystem.syncfs(&request, self.request.nodeid(), self.reply());
+                filesystem.syncfs(&request, node, self.reply());
             }
             ll::Operation::SetXAttr(x) => {
                 filesystem.setxattr(
                     &request,
-                    self.request.nodeid(),
+                    node,
                     x.name(),
                     x.value(),
                     x.flags(),
@@ -380,39 +459,33 @@ impl<'a> RequestWithSender<'a> {
                 );
             }
             ll::Operation::GetXAttr(x) => {
-                filesystem.getxattr(
-                    &request,
-                    self.request.nodeid(),
-                    x.name(),
-                    x.size_u32(),
-                    self.reply(),
-                );
+                filesystem.getxattr(&request, node, x.name(), x.size_u32(), self.reply());
             }
             ll::Operation::ListXAttr(x) => {
-                filesystem.listxattr(&request, self.request.nodeid(), x.size(), self.reply());
+                filesystem.listxattr(&request, node, x.size(), self.reply());
             }
             ll::Operation::RemoveXAttr(x) => {
-                filesystem.removexattr(&request, self.request.nodeid(), x.name(), self.reply());
+                filesystem.removexattr(&request, node, x.name(), self.reply());
             }
             ll::Operation::Access(x) => {
-                filesystem.access(&request, self.request.nodeid(), x.mask(), self.reply());
+                filesystem.access(&request, node, x.mask(), self.reply());
             }
             ll::Operation::Create(x) => {
                 filesystem.create(
                     &request,
-                    self.request.nodeid(),
+                    node,
                     x.name().as_ref(),
                     x.mode(),
                     x.umask(),
                     x.flags(),
-                    self.reply(),
+                    self.tracked(Some(x.name().as_ref()), OpenFlags(x.flags()), false),
                 );
             }
             ll::Operation::GetLk(x) => {
                 filesystem.getlk(
                     &request,
-                    self.request.nodeid(),
-                    x.file_handle(),
+                    node,
+                    handle(x.file_handle())?,
                     x.lock_owner(),
                     x.lock().range.0,
                     x.lock().range.1,
@@ -424,8 +497,8 @@ impl<'a> RequestWithSender<'a> {
             ll::Operation::SetLk(x) => {
                 filesystem.setlk(
                     &request,
-                    self.request.nodeid(),
-                    x.file_handle(),
+                    node,
+                    handle(x.file_handle())?,
                     x.lock_owner(),
                     x.lock().range.0,
                     x.lock().range.1,
@@ -436,13 +509,7 @@ impl<'a> RequestWithSender<'a> {
                 );
             }
             ll::Operation::BMap(x) => {
-                filesystem.bmap(
-                    &request,
-                    self.request.nodeid(),
-                    x.block_size(),
-                    x.block(),
-                    self.reply(),
-                );
+                filesystem.bmap(&request, node, x.block_size(), x.block(), self.reply());
             }
 
             ll::Operation::IoCtl(x) => {
@@ -451,8 +518,8 @@ impl<'a> RequestWithSender<'a> {
                 }
                 filesystem.ioctl(
                     &request,
-                    self.request.nodeid(),
-                    x.file_handle(),
+                    node,
+                    handle(x.file_handle())?,
                     x.flags(),
                     x.command(),
                     x.in_data(),
@@ -465,8 +532,8 @@ impl<'a> RequestWithSender<'a> {
 
                 filesystem.poll(
                     &request,
-                    self.request.nodeid(),
-                    x.file_handle(),
+                    node,
+                    handle(x.file_handle())?,
                     ph,
                     x.events(),
                     x.flags(),
@@ -478,13 +545,26 @@ impl<'a> RequestWithSender<'a> {
                 return Err(Errno::ENOSYS);
             }
             ll::Operation::BatchForget(x) => {
-                filesystem.batch_forget(&request, ForgetOne::slice_from_inner(x.nodes())); // no reply
+                let nodes = ForgetOne::slice_from_inner(x.nodes());
+                if let Some(session) = &self.session {
+                    let mapped: Vec<_> = nodes
+                        .iter()
+                        .map(|n| {
+                            let local = session.inode(n.nodeid());
+                            session.forget(n.nodeid(), n.nlookup());
+                            ForgetOne::new(local, n.nlookup())
+                        })
+                        .collect();
+                    filesystem.batch_forget(&request, &mapped);
+                } else {
+                    filesystem.batch_forget(&request, nodes);
+                }
             }
             ll::Operation::FAllocate(x) => {
                 filesystem.fallocate(
                     &request,
-                    self.request.nodeid(),
-                    x.file_handle(),
+                    node,
+                    handle(x.file_handle())?,
                     x.offset()?,
                     x.len()?,
                     x.mode(),
@@ -494,12 +574,12 @@ impl<'a> RequestWithSender<'a> {
             ll::Operation::ReadDirPlus(x) => {
                 filesystem.readdirplus(
                     &request,
-                    self.request.nodeid(),
-                    x.file_handle(),
+                    node,
+                    handle(x.file_handle())?,
                     x.offset(),
                     ReplyDirectoryPlus::new(
                         self.request.unique(),
-                        self.sender.clone(),
+                        self.tracked_sender(None, OpenFlags(0), true),
                         x.size() as usize,
                     )
                     .with_mapping(self.mapping),
@@ -508,9 +588,9 @@ impl<'a> RequestWithSender<'a> {
             ll::Operation::Rename2(x) => {
                 filesystem.rename(
                     &request,
-                    x.from().dir,
+                    inode(x.from().dir),
                     x.from().name.as_ref(),
-                    x.to().dir,
+                    inode(x.to().dir),
                     x.to().name.as_ref(),
                     x.flags(),
                     self.reply(),
@@ -519,8 +599,8 @@ impl<'a> RequestWithSender<'a> {
             ll::Operation::Lseek(x) => {
                 filesystem.lseek(
                     &request,
-                    self.request.nodeid(),
-                    x.file_handle(),
+                    node,
+                    handle(x.file_handle())?,
                     x.offset(),
                     x.whence(),
                     self.reply(),
@@ -530,11 +610,11 @@ impl<'a> RequestWithSender<'a> {
                 let (i, o) = (x.src()?, x.dest()?);
                 filesystem.copy_file_range(
                     &request,
-                    i.inode,
-                    i.file_handle,
+                    inode(i.inode),
+                    resolve(i.inode, i.file_handle)?,
                     i.offset,
-                    o.inode,
-                    o.file_handle,
+                    inode(o.inode),
+                    resolve(o.inode, o.file_handle)?,
                     o.offset,
                     x.len(),
                     x.flags(),
@@ -547,15 +627,15 @@ impl<'a> RequestWithSender<'a> {
             }
             #[cfg(target_os = "macos")]
             ll::Operation::GetXTimes(x) => {
-                filesystem.getxtimes(&request, x.nodeid(), self.reply());
+                filesystem.getxtimes(&request, inode(x.nodeid()), self.reply());
             }
             #[cfg(target_os = "macos")]
             ll::Operation::Exchange(x) => {
                 filesystem.exchange(
                     &request,
-                    x.from().dir,
+                    inode(x.from().dir),
                     x.from().name.as_ref(),
-                    x.to().dir,
+                    inode(x.to().dir),
                     x.to().name.as_ref(),
                     x.options(),
                     self.reply(),
